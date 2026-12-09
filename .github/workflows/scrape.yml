@@ -1,28 +1,38 @@
 # 每日自動抓展覽資料,commit 回 repo 的 data/exhibitions.json
-# 台北時間每天早上 08:00(UTC 00:00)。也可到 Actions 頁面手動觸發(workflow_dispatch)。
 #
-# 失敗可視性:
-#   全部來源失敗 → scrape.py exit 1,不寫檔、不 commit            → 紅燈
-#   部分來源失敗 → scrape.py exit 2,檔案照寫(該源標 stale)、
-#                  仍 commit 保住部分資料,但最後一步主動 exit 1  → 紅燈
-#   全部成功                                                    → 綠燈
+# 時間:台北每天 04:17(UTC 20:17)。整點是 GitHub Actions 最壅塞的時段,排程常被延後好幾小時
+# (舊設定 UTC 00:00 實際在台北 10:48~22:01 才跑完,59 次只有 2 次趕上 app 09:00 的同步),
+# 所以改在非整點、而且提早到清晨,就算被延後幾小時也還來得及。也可到 Actions 頁面手動觸發。
+#
+# 失敗可視性(scrape.py 的退出碼由下面自己接住,不用 continue-on-error ——
+# 那會讓這一步的 conclusion 永遠是 success,下游的判斷全部失準,全部失敗時反而亮綠燈):
+#   全部來源失敗 / 程式崩潰 → 不寫檔、不 commit                             → 紅燈
+#   部分來源失敗(exit 2)   → 檔案照寫(該源標 stale)、照樣 commit 保住部分資料,
+#                              最後一步主動 exit 1                         → 紅燈
+#   全部成功                                                              → 綠燈
 name: scrape-exhibitions
 
 on:
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "17 20 * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# 手動觸發和排程撞在一起時排隊,不要兩個同時改資料檔
+concurrency:
+  group: scrape-exhibitions
+  cancel-in-progress: false
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -37,40 +47,44 @@ jobs:
       - name: Run scraper
         id: scrape
         working-directory: scraper
-        # 部分來源失敗會回 2;那不算「這一步的錯」,資料要留給下面 commit。
-        continue-on-error: true
+        # 0 = 全部成功、2 = 部分失敗(檔案已寫,要留給下面 commit)→ 這一步算成功;
+        # 其他(1 = 全部失敗、崩潰)→ 這一步直接紅,後面不 commit。
         run: |
-          set -e
+          set +e
           python scrape.py \
             --out ../data/exhibitions.json \
             --moc-categories "${{ vars.MOC_CATEGORIES || '6,17' }}" \
             --udn-categories "${{ vars.UDN_CATEGORIES || '231,205' }}"
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then
+            echo "::error::scrape.py 退出碼 $code(所有來源都失敗或程式錯誤),資料沒有更新"
+            exit 1
+          fi
 
       - name: Commit if changed
-        if: always() && steps.scrape.conclusion != 'failure'
+        if: steps.scrape.outputs.exit_code == '0' || steps.scrape.outputs.exit_code == '2'
         run: |
           set -e
           git config user.name "expo-bot"
           git config user.email "actions@users.noreply.github.com"
           git add data/exhibitions.json
           git diff --cached --quiet && exit 0
-          git commit -m "data: $(date +%F) 自動更新展覽資料"
+          # runner 是 UTC;04:17 跑的時候 UTC 還是前一天,commit 標題用台北日期才對得上 generatedAt
+          git commit -m "data: $(TZ=Asia/Taipei date +%F) 自動更新展覽資料"
           # 排程跑到一半若有別的 commit 進來,push 會因 non-fast-forward 被拒。
           # 先 rebase 再推,撞到時再重試一次。
           git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
           git push || { git pull --rebase --autostash origin "${GITHUB_REF_NAME}"; git push; }
 
       # 最後才判紅燈:此時資料已 push,不會因為失敗而丟掉當天的部分結果。
+      # 只在 scrape.py 真的寫出檔案(0 或 2)時才讀;其他情況上面那一步已經紅了。
       - name: Report source status
-        if: always()
+        if: steps.scrape.outputs.exit_code == '0' || steps.scrape.outputs.exit_code == '2'
         run: |
           python - <<'PY'
-          import json, os, sys
-          p = "data/exhibitions.json"
-          if not os.path.exists(p):
-              print("::error::沒有產出 data/exhibitions.json(所有來源可能都失敗)")
-              sys.exit(1)
-          doc = json.load(open(p, encoding="utf-8"))
+          import json, sys
+          doc = json.load(open("data/exhibitions.json", encoding="utf-8"))
           status = doc.get("sourceStatus", {})
           print("generatedAt =", doc.get("generatedAt"))
           for k, v in status.items():

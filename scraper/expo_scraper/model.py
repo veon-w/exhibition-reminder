@@ -6,12 +6,17 @@ from dataclasses import dataclass, asdict, field
 
 @dataclass
 class Exhibition:
-    id: str                 # "{source}:{sourceId}",twtc 經 reconciliation 沿用舊 id
+    # 新資料是 "{source}:{sourceId}"。reconcile 為了不斷追蹤會沿用舊 id,所以 id 不一定等於
+    # source:sourceId(twtc 舊雜湊 id、moc 跨年續檔、ff 改網址);sourceId 永遠是來源目前的原生鍵。
+    id: str
     source: str             # "moc" | "twtc" | "udn" | "ff" | "cwt"
     sourceId: str
     title: str
     startDate: str          # ISO yyyy-mm-dd
     endDate: str
+    # 閉展日只是登錄期限、不是真的閉展日(moc 年度登錄的 12/31、常設展)。app 不發閉展提醒。
+    # 由 reconcile 依合併後的日期統一計算,來源解析時不用填。
+    endDateProvisional: bool = False
     venueName: str = ""
     address: str = ""
     city: str = ""

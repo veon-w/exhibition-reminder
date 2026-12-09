@@ -2,14 +2,20 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# 爬蟲寫檔的暫存與壞檔備份(scrape.py 先寫 .tmp 再換名;解析失敗的前次檔備份成 .bad)
+data/*.tmp
+data/*.bad
+
 # Android
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties
 android/.idea/
+.idea/
+# APK 一律不進版控(公開 repo)。發佈走 GitHub Release,見 release.ps1。
 *.apk
-!android/app/release/*.apk
 
 # 簽名金鑰(絕不進版控)
 android/keystore/

@@ -1,6 +1,7 @@
 """共用工具:縣市解析、標題正規化、相似度、日期。"""
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from datetime import date, datetime
@@ -79,6 +80,21 @@ def normalize_title(s: str) -> str:
     return re.sub(r"[\W_]+", "", s, flags=re.UNICODE)
 
 
+_YEAR_RE = re.compile(r"(?:19|20)\d{2}|\d{2,3}年")
+
+
+def core_title(s: str) -> str:
+    """跨年續檔比對用:先拿掉年份(2026、115年)再正規化。
+    年度重新登錄時標題常只差在年份,其餘一字不差。"""
+    return normalize_title(_YEAR_RE.sub("", unicodedata.normalize("NFKC", s or "")))
+
+
+def twtc_legacy_id(title: str, start: str) -> str:
+    """twtc 舊版的 sourceId:sha1(正規化展名|起日) 前 10 碼。
+    現在改用站內 id;這個公式只留給「沒有站內 id 的列」和「把舊 id 對回來」用,不可改動。"""
+    return hashlib.sha1(f"{normalize_title(title)}|{start}".encode()).hexdigest()[:10]
+
+
 def _bigrams(s: str) -> set[str]:
     if len(s) < 2:
         return {s} if s else set()
@@ -103,14 +119,23 @@ def slash_date_to_iso(s: str) -> str:
     return datetime.strptime(s.strip(), "%Y/%m/%d").date().isoformat()
 
 
-def parse_md_period(period: str, year: int) -> tuple[str, str]:
-    """twtc 的 '07/03 ~ 07/06' + 年份 → ISO 起訖;結束月份小於開始月份視為跨年。"""
+def parse_md_period(period: str, year: int, quarter: int | None = None) -> tuple[str, str]:
+    """twtc 的 '07/03 ~ 07/06' + 表格年份 → ISO 起訖。
+
+    結束月份小於開始月份 = 跨年。跨年的展出現在第 1 季的表裡時,開始日一定是前一年
+    (第 1 季的表不可能有同年 12 月開始的展),其餘情況是結束日落在下一年。
+    """
     m = re.match(r"\s*(\d{1,2})/(\d{1,2})\s*~\s*(\d{1,2})/(\d{1,2})", period)
     if not m:
         raise ValueError(f"無法解析檔期: {period!r}")
     sm, sd, em, ed = (int(x) for x in m.groups())
-    ey = year + 1 if em < sm else year
-    return date(year, sm, sd).isoformat(), date(ey, em, ed).isoformat()
+    sy, ey = year, year
+    if em < sm:
+        if quarter == 1:
+            sy = year - 1
+        else:
+            ey = year + 1
+    return date(sy, sm, sd).isoformat(), date(ey, em, ed).isoformat()
 
 
 def strip_html(s: str) -> str:

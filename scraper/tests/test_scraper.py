@@ -7,14 +7,14 @@ import pytest
 
 from expo_scraper.links import build_links
 from expo_scraper.model import Exhibition
-from expo_scraper.reconcile import reconcile
+from expo_scraper.reconcile import _exhibition_from_prev, reconcile
 from expo_scraper.sources import cwt as cwt_src
 from expo_scraper.sources import ff as ff_src
-from expo_scraper.sources.moc import _parse_one
-from expo_scraper.sources.twtc import _parse_rows
+from expo_scraper.sources.moc import _image_url, _parse_one
+from expo_scraper.sources.twtc import _parse_rows, _quarters_to_fetch, _split_venues
 from expo_scraper.sources.udn import QINFO_RE, _parse_cards, _parse_sale_dt
-from expo_scraper.util import (extract_city, guess_city, parse_md_period,
-                               title_similarity, today_taipei)
+from expo_scraper.util import (core_title, extract_city, guess_city, parse_md_period,
+                               title_similarity, today_taipei, twtc_legacy_id)
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -40,6 +40,16 @@ def test_guess_city_venue_hints():
 def test_parse_md_period_cross_year():
     assert parse_md_period("12/31 ~ 01/04", 2026) == ("2026-12-31", "2027-01-04")
     assert parse_md_period("07/03 ~ 07/06", 2026) == ("2026-07-03", "2026-07-06")
+    # 第 4 季的表:結束日在下一年
+    assert parse_md_period("12/31 ~ 01/04", 2026, 4) == ("2026-12-31", "2027-01-04")
+    # 第 1 季的表列出跨年展:開始日一定是前一年(第 1 季不可能有同年 12 月開始的展)
+    assert parse_md_period("12/31 ~ 01/04", 2027, 1) == ("2026-12-31", "2027-01-04")
+
+
+def test_core_title_ignores_year():
+    assert core_title("2026【唱 我們的歌】") == core_title("2027【唱 我們的歌】")
+    assert core_title("115年度館藏特展") == core_title("116年度館藏特展")
+    assert core_title("埃及之王") != core_title("埃及木乃伊")
 
 
 def test_title_similarity():
@@ -59,9 +69,23 @@ def test_moc_parse():
     with_hours = [x for x in exs if x.openTime]
     assert len(with_hours) > len(exs) * 0.9
     assert all(len(x.openTime) == 5 and ":" in x.openTime for x in with_hours)
-    assert all(x.onSales in ("Y", "N", "UNKNOWN") for x in exs)
+    # 來源的 onSales 是「有沒有售票」,不是「開賣了沒」→ 一律 UNKNOWN,免得 app 誤發「開賣了」
+    assert all(x.onSales == "UNKNOWN" for x in exs)
     # 殭屍資料被濾掉:全部 endDate >= cutoff
     assert all(x.endDate >= "2026-07-29" for x in exs)
+    # 圖片網址:沒有重複前綴(https://cloud.culture.twhttps://…)
+    imgs = [x.imageUrl for x in exs if x.imageUrl]
+    assert imgs and all(u.startswith("https://") and u.count("http") == 1 for u in imgs)
+
+
+def test_moc_image_url_repair():
+    doubled = "https://cloud.culture.twhttps://cloud.culture.tw/e_new_upload/a.jpg"
+    assert _image_url(doubled) == "https://cloud.culture.tw/e_new_upload/a.jpg"
+    assert _image_url(" https://cloud.culture.tw/a.jpg ") == "https://cloud.culture.tw/a.jpg"
+    assert _image_url("/e_new_upload/a.jpg") == "https://cloud.culture.tw/e_new_upload/a.jpg"
+    assert _image_url(None) == ""
+    # 查詢字串裡帶網址的正常連結不能被切掉
+    assert _image_url("https://x.tw/img?u=https://y.tw/a.jpg") == "https://x.tw/img?u=https://y.tw/a.jpg"
 
 
 def test_twtc_parse():
@@ -73,6 +97,30 @@ def test_twtc_parse():
     assert len(exs) == 44
     assert all(e.city == "臺北市" for e in exs)
     assert all("more" not in e.title.lower()[-6:] for e in exs)  # more 連結字樣已清除
+    # sourceId 是 more 連結的站內 id(改名、改期都不變),不再是標題雜湊
+    first = next(e for e in exs if e.title == "2026台北烈酒暨白色酒展")
+    assert first.sourceId == "30741" and first.id == "twtc:30741"
+    assert all(e.sourceId.isdigit() for e in exs)
+    assert len({e.id for e in exs}) == 44
+
+
+def test_twtc_split_glued_venues():
+    assert _split_venues("南港展覽館2館南港展覽館1館") == ["南港展覽館2館", "南港展覽館1館"]
+    assert _split_venues("世貿一館南港展覽館2館南港展覽館1館") == ["世貿一館", "南港展覽館2館", "南港展覽館1館"]
+    assert _split_venues("世貿一館") == ["世貿一館"]
+    assert _split_venues("台北國際會議中心") == ["台北國際會議中心"]
+
+
+def test_twtc_quarters_cover_lookback_and_next_year():
+    from datetime import date
+    years = {"2025", "2026", "2027", "2028"}
+    # 12 月:本季到明年第 4 季,已過的季度不抓(保留期外的舊展不會再被帶回來)
+    assert _quarters_to_fetch(date(2026, 12, 10), years) == [
+        (2026, 4), (2027, 1), (2027, 2), (2027, 3), (2027, 4)]
+    # 1 月初仍抓前一年第 4 季:跨年展(12/31~1/4)不會在展期中被當成下架
+    assert _quarters_to_fetch(date(2027, 1, 5), years)[0] == (2026, 4)
+    # 頁面沒有的年份跳過
+    assert _quarters_to_fetch(date(2027, 1, 5), {"2027"})[0] == (2027, 1)
 
 
 def test_udn_parse():
@@ -218,10 +266,11 @@ def test_reconcile_old_ended_dropped():
 
 
 def test_reconcile_ended_within_grace_kept():
-    """閉展未滿 KEEP_ENDED_DAYS 天仍保留(保留期邊界)。"""
+    """閉展未滿 KEEP_ENDED_DAYS 天仍保留(保留期邊界)。
+    已閉展而被來源濾掉是正常結束,不是下架:removedAt 不設,app 才不會亮「來源已移除」。"""
     prev = [_twtc("twtc:recent", "剛結束的展", _day(-40), _day(-10)).to_dict()]
     out = reconcile([], prev, {"twtc"}, _NOW_ISO)
-    assert len(out) == 1 and out[0].removedAt is not None
+    assert len(out) == 1 and out[0].removedAt is None
 
 
 # ---------- 前次資料檔的容錯 ----------
@@ -289,26 +338,181 @@ def test_real_repo_prev_file_still_reconciles():
     doc = _json.loads(raw.read_text(encoding="utf-8"))
     entries = doc.get("exhibitions", [])
     assert entries, "資料檔應該是空的?"
-    out = reconcile([], entries, set(), _NOW_ISO)
-    # 全部來源都算「本次失敗」→ 除了超過保留期的,其他都該原樣沿用
-    assert len(out) > len(entries) * 0.5, f"沿用比例太低:{len(out)}/{len(entries)}"
+    # 每一筆都要能還原。不拿「今天」比保留比例:資料一停更,那種斷言就會在某天無聲變紅,
+    # 而這個測試跑在爬蟲之前,正好擋住那次本來會修好資料的執行。
+    broken = [p.get("id") for p in entries if _exhibition_from_prev(p) is None]
+    assert broken == [], f"無法還原:{broken[:5]}"
+    reconcile([], entries, set(), _NOW_ISO)   # 整份走一次對帳不能炸
+
+
+# ---------- 身分延續:moc 跨年續檔 ----------
+# 續檔規則跟日曆綁在一起(12/31 → 次年 1/1),所以用「今年」組日期;都在今年或以後,不會被保留期濾掉。
+_Y = _TODAY.year
+
+
+def _moc(id_, title, start, end, venue="奇美博物館", **kw):
+    return Exhibition(id=id_, source="moc", sourceId=id_.split(":")[1], title=title,
+                      startDate=start, endDate=end, venueName=venue, **kw)
+
+
+def test_moc_continuation_both_in_source_merged_into_old_id():
+    """新舊兩年的登錄同時在來源上 → 併成一筆:id 用舊的,展期接起來,資料用新的。"""
+    old = _moc("moc:a1", "大英博物館鉅獻《埃及之王:法老》", f"{_Y}-01-29", f"{_Y}-12-31")
+    new = _moc("moc:a2", "大英博物館鉅獻《埃及之王:法老》", f"{_Y + 1}-01-01", f"{_Y + 1}-01-10",
+               priceText="新票價")
+    prev = [old.to_dict(), new.to_dict()]          # 前次兩筆分開存在
+    fresh = [_moc("moc:a1", old.title, old.startDate, old.endDate), new]
+    out = reconcile(fresh, prev, {"moc"}, _NOW_ISO)
+    assert [e.id for e in out] == ["moc:a1"]       # 新 UID 不再單獨出現(也不留「已下架」殘影)
+    e = out[0]
+    assert (e.startDate, e.endDate) == (f"{_Y}-01-29", f"{_Y + 1}-01-10")
+    assert e.sourceId == "a2" and e.priceText == "新票價"
+    assert e.endDateProvisional is False           # 真正的閉展日接上了,不再是 12/31 佔位
+
+
+def test_moc_continuation_survives_old_record_disappearing():
+    """舊登錄閉展被來源濾掉、只剩新登錄 → 仍接回舊 id;之後每天都靠 sourceId 接回。"""
+    old = _moc("moc:a1", "三昧堂精工布袋戲展", f"{_Y}-01-31", f"{_Y}-12-31", venue="嘉義縣表演藝術中心")
+    new = _moc("moc:a2", "三昧堂精工布袋戲展", f"{_Y + 1}-01-01", f"{_Y + 1}-01-31",
+               venue="嘉義縣表演藝術中心")
+    day1 = reconcile([new], [old.to_dict()], {"moc"}, _NOW_ISO)
+    assert [e.id for e in day1] == ["moc:a1"]
+    assert (day1[0].startDate, day1[0].endDate) == (f"{_Y}-01-31", f"{_Y + 1}-01-31")
+    again = _moc("moc:a2", new.title, new.startDate, new.endDate, venue=new.venueName)
+    day2 = reconcile([again], [e.to_dict() for e in day1], {"moc"}, _NOW_ISO)
+    assert [e.id for e in day2] == ["moc:a1"] and day2[0].startDate == f"{_Y}-01-31"
+
+
+def test_moc_alias_and_old_record_back_in_source_same_day():
+    """前次已合併;今天舊、新登錄又同時出現 → 仍是一筆,不會因為兩筆都對到舊 id 而撞號。"""
+    merged = _moc("moc:a1", "郵玩數世界", f"{_Y}-06-27", f"{_Y + 1}-01-10")
+    merged.sourceId = "a2"
+    fresh = [_moc("moc:a1", "郵玩數世界", f"{_Y}-06-27", f"{_Y}-12-31"),
+             _moc("moc:a2", "郵玩數世界", f"{_Y + 1}-01-01", f"{_Y + 1}-01-10")]
+    out = reconcile(fresh, [merged.to_dict()], {"moc"}, _NOW_ISO)
+    assert [(e.id, e.startDate, e.endDate) for e in out] == [
+        ("moc:a1", f"{_Y}-06-27", f"{_Y + 1}-01-10")]
+
+
+def test_moc_not_continuation_when_not_year_boundary():
+    """同名同館但不是「12/31 → 次年 1/1~1/7」的銜接 → 兩檔各自獨立,不合併。"""
+    a = _moc("moc:b1", "週末市集", _day(10), _day(11))
+    b = _moc("moc:b2", "週末市集", _day(17), _day(18))
+    out = reconcile([a, b], [], {"moc"}, _NOW_ISO)
+    assert sorted(e.id for e in out) == ["moc:b1", "moc:b2"]
+    # 跨年但間隔超過 7 天,或場館不同,都不合併
+    c = _moc("moc:c1", "年度特展", f"{_Y}-01-01", f"{_Y}-12-31")
+    d = _moc("moc:c2", "年度特展", f"{_Y + 1}-01-15", f"{_Y + 1}-12-31")
+    e = _moc("moc:c3", "年度特展", f"{_Y + 1}-01-01", f"{_Y + 1}-12-31", venue="別的館")
+    out = reconcile([c, d, e], [], {"moc"}, _NOW_ISO)
+    assert sorted(x.id for x in out) == ["moc:c1", "moc:c2", "moc:c3"]
+
+
+def test_end_date_provisional():
+    out = {e.id: e for e in reconcile([
+        _moc("moc:p1", "館藏精選", f"{_Y}-01-01", f"{_Y}-12-31"),     # 年度登錄
+        _moc("moc:p2", "高雄風情油畫展", f"{_Y}-01-02", f"{_Y}-12-31"),  # 1/2 起也是年度登錄
+        _moc("moc:p3", "常設展:臺灣的故事", _day(-100), _day(200)),     # 常設展
+        _moc("moc:p4", "期間限定特展", _day(-10), _day(20)),            # 真的閉展日
+        _twtc("twtc:p5", "某商展", f"{_Y}-12-28", f"{_Y}-12-31"),     # 只有 moc 的 12/31 是佔位
+    ], [], {"moc", "twtc"}, _NOW_ISO)}
+    assert out["moc:p1"].endDateProvisional and out["moc:p2"].endDateProvisional
+    assert out["moc:p3"].endDateProvisional
+    assert not out["moc:p4"].endDateProvisional and not out["twtc:p5"].endDateProvisional
+    assert "endDateProvisional" in out["moc:p1"].to_dict()     # app 讀得到這個欄位
+
+
+# ---------- 身分延續:twtc 站內 id、ff 改網址 ----------
+
+def test_twtc_site_id_migration_keeps_legacy_id():
+    """改用站內 id 後的第一次執行:用舊公式算出雜湊對回舊 id;之後改名也靠 sourceId 接回。"""
+    title, start, end = "2026台北國際旅展", _day(30), _day(33)
+    legacy = f"twtc:{twtc_legacy_id(title, start)}"
+    prev = [_twtc(legacy, title, start, end).to_dict()]
+    fresh = [_twtc("twtc:31047", title, start, end)]
+    day1 = reconcile(fresh, prev, {"twtc"}, _NOW_ISO)
+    assert [(e.id, e.sourceId) for e in day1] == [(legacy, "31047")]
+    # 隔天主辦方改名(相似度很低,舊的啟發式接不回來)→ 靠站內 id 接回
+    renamed = [_twtc("twtc:31047", "ITF Taipei", start, end)]
+    day2 = reconcile(renamed, [e.to_dict() for e in day1], {"twtc"}, _NOW_ISO)
+    assert [(e.id, e.title) for e in day2] == [(legacy, "ITF Taipei")]
+
+
+def test_twtc_similarity_ignores_ended_candidates():
+    """上一屆(已閉展)的同名展不能被當成「改名」接到新的一屆上。"""
+    prev = [_twtc("twtc:old", "第36屆台北國際家具展", _day(-20), _day(-17)).to_dict()]
+    fresh = [_twtc("twtc:999", "第37屆台北國際家具展", _day(10), _day(13))]
+    out = reconcile(fresh, prev, {"twtc"}, _NOW_ISO)
+    assert sorted(e.id for e in out) == ["twtc:999", "twtc:old"]
+
+
+def test_ff_url_change_keeps_old_id():
+    """ff 的 id 是詳情頁網址雜湊;網址改了但同名、檔期重疊 → 沿用舊 id。"""
+    def ff(id_, title, s, e):
+        return Exhibition(id=id_, source="ff", sourceId=id_.split(":")[1], title=title,
+                          startDate=s, endDate=e)
+    prev = [ff("ff:old", "Fancy Frontier開拓動漫祭 48", _day(60), _day(62)).to_dict()]
+    fresh = [ff("ff:new", "Fancy Frontier開拓動漫祭 48", _day(60), _day(62))]
+    out = reconcile(fresh, prev, {"ff"}, _NOW_ISO)
+    assert [(e.id, e.sourceId) for e in out] == [("ff:old", "new")]
+    # 下一屆(檔期不重疊)不能被接到這一屆的 id 上
+    nxt = [ff("ff:n49", "Fancy Frontier開拓動漫祭 49", _day(240), _day(242))]
+    out = reconcile(nxt, [e.to_dict() for e in out], {"ff"}, _NOW_ISO)
+    assert sorted(e.id for e in out) == ["ff:n49", "ff:old"]
+
+
+# ---------- 保留期 / 下架判定 ----------
+
+def test_fresh_items_ended_long_ago_dropped():
+    """來源殘留的舊檔期(本次抓到但閉展超過保留期)也要移出,不能因為「本次有抓到」就永久保留。"""
+    fresh = [_twtc("twtc:1", "早就結束的展", _day(-60), _day(-45)),
+             _twtc("twtc:2", "剛結束的展", _day(-12), _day(-10)),
+             _twtc("twtc:3", "還沒開始的展", _day(5), _day(8))]
+    out = reconcile(fresh, [], {"twtc"}, _NOW_ISO)
+    assert sorted(e.id for e in out) == ["twtc:2", "twtc:3"]
+
+
+def test_removed_only_after_two_consecutive_misses():
+    """來源時有時無:上一次還在、這次沒抓到 → 先不標下架;連續兩次沒抓到才標。"""
+    prev_gen = f"{_day(-1)}T08:00:00+08:00"
+    seen_last_run = _twtc("twtc:1", "某展", _day(20), _day(25))
+    seen_last_run.lastSeenAt = prev_gen
+    missed_before = _twtc("twtc:2", "另一展", _day(20), _day(25))
+    missed_before.lastSeenAt = f"{_day(-2)}T08:00:00+08:00"
+    out = {e.id: e for e in reconcile(
+        [], [seen_last_run.to_dict(), missed_before.to_dict()], {"twtc"}, _NOW_ISO, prev_gen)}
+    assert out["twtc:1"].removedAt is None
+    assert out["twtc:2"].removedAt == _NOW_ISO
 
 
 # ---------- links ----------
 
 def test_links_cross_source_only():
-    a = _twtc("twtc:aaa", "台北寵物展", "2026-09-01", "2026-09-05")
+    a = _twtc("twtc:aaa", "台北寵物展", _day(20), _day(24))
     b = Exhibition(id="udn:x", source="udn", sourceId="x", title="臺北寵物展",
-                   startDate="2026-09-01", endDate="2026-09-05")
-    c = _twtc("twtc:ccc", "台北寵物展(二館)", "2026-09-01", "2026-09-05")
+                   startDate=_day(20), endDate=_day(24))
+    c = _twtc("twtc:ccc", "台北寵物展(二館)", _day(20), _day(24))
     links = build_links([a, b, c])
     pairs = {(l.idA, l.idB) for l in links}
     assert ("twtc:aaa", "udn:x") in pairs
     assert ("twtc:aaa", "twtc:ccc") not in pairs  # 同源不建議
 
 
-def test_links_no_date_overlap_no_link():
-    a = _twtc("twtc:aaa", "台北寵物展", "2026-09-01", "2026-09-05")
+def test_links_skip_ended_and_removed():
+    """已閉展或已下架的展不建議連結(避免已結束的追蹤展冒出新連結而誤發「開賣了」)。"""
+    a = _twtc("twtc:aaa", "台北寵物展", _day(-10), _day(-5))     # 已閉展
     b = Exhibition(id="udn:x", source="udn", sourceId="x", title="台北寵物展",
-                   startDate="2027-03-01", endDate="2027-03-05")
+                   startDate=_day(-12), endDate=_day(3))
+    assert build_links([a, b]) == []
+    c = _twtc("twtc:ccc", "台北寵物展", _day(1), _day(4))
+    c.removedAt = _NOW_ISO                                         # 已下架
+    assert build_links([c, b]) == []
+    d = _twtc("twtc:ddd", "台北寵物展", _day(1), _day(4))
+    assert [(l.idA, l.idB) for l in build_links([d, b])] == [("twtc:ddd", "udn:x")]
+
+
+def test_links_no_date_overlap_no_link():
+    a = _twtc("twtc:aaa", "台北寵物展", _day(20), _day(24))
+    b = Exhibition(id="udn:x", source="udn", sourceId="x", title="台北寵物展",
+                   startDate=_day(200), endDate=_day(204))
     assert build_links([a, b]) == []

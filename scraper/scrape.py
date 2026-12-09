@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from expo_scraper.links import build_links
 from expo_scraper.model import Exhibition
@@ -60,6 +63,13 @@ def main() -> int:
 
     session = requests.Session()
     session.headers["User-Agent"] = UA
+    # 暫時性錯誤(逾時、5xx、429)自動重試,間隔 2s、4s、8s;以前一次失敗整個來源當天就變 stale。
+    # twtc 的 postback 是 POST,但只是查詢表單,重送無副作用。
+    retry = Retry(total=3, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504),
+                  allowed_methods=frozenset({"GET", "POST"}), raise_on_status=False)
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
 
     now_iso = now_taipei_iso()
     fresh: list[Exhibition] = []
@@ -90,7 +100,9 @@ def main() -> int:
         print("所有來源全部失敗,不更新檔案", file=sys.stderr)
         return 1
 
-    merged = reconcile(fresh, prev.get("exhibitions", []), fresh_sources, now_iso)
+    prev_generated_at = prev.get("generatedAt")
+    merged = reconcile(fresh, prev.get("exhibitions", []), fresh_sources, now_iso,
+                       prev_generated_at if isinstance(prev_generated_at, str) else None)
     merged.sort(key=lambda e: (e.startDate, e.id))
     links = build_links(merged)
 
@@ -102,7 +114,10 @@ def main() -> int:
         "suggestedLinks": [l.to_dict() for l in links],
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    # 先寫暫存檔再換名:寫到一半中斷(CI 逾時、磁碟滿)時,舊檔仍完整,不會留下半個 JSON
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, out_path)
     print(f"輸出 {len(merged)} 筆展覽、{len(links)} 條跨源連結 → {out_path}", file=sys.stderr)
 
     stale = sorted(n for n, s in status.items() if s != "ok")

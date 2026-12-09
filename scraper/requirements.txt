@@ -1,3 +1,5 @@
 requests>=2.31
 beautifulsoup4>=4.12
 pytest>=8
+# zoneinfo needs this on Windows (no system tz database); Linux runners skip it
+tzdata; platform_system == "Windows"

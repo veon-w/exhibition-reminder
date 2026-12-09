@@ -7,9 +7,11 @@ from datetime import timedelta
 import requests
 
 from ..model import Exhibition
-from ..util import extract_city, slash_date_to_iso, strip_html, today_taipei, truncate
+from ..util import (extract_city, guess_city, slash_date_to_iso, strip_html, today_taipei,
+                    truncate)
 
 API = "https://cloud.culture.tw/frontsite/trans/SearchShowAction.do"
+SITE = "https://cloud.culture.tw"
 CATEGORY_NAMES = {"6": "展覽", "17": "演唱會", "1": "音樂"}
 STALE_DAYS = 7  # 來源偶爾殘留已閉展資料,閉展超過 7 天的直接濾掉
 
@@ -51,6 +53,7 @@ def _parse_one(e: dict, cat: str, cutoff: str) -> list[Exhibition]:
     if open_t == "00:00" and close_t == "00:00":  # 兩個都 00:00 = 來源沒填
         open_t = close_t = ""
 
+    venue = (show.get("locationName") or "").strip()
     return [Exhibition(
         id=f"moc:{e['UID']}",
         source="moc",
@@ -58,19 +61,40 @@ def _parse_one(e: dict, cat: str, cutoff: str) -> list[Exhibition]:
         title=(e.get("title") or "").strip(),
         startDate=start,
         endDate=end,
-        venueName=(show.get("locationName") or "").strip(),
+        venueName=venue,
         address=address,
-        city=extract_city(address),
+        # 地址常從區名開始(「中正區…」);場館名稱有時帶縣市(「八德區(桃園市)」)
+        city=extract_city(address) or extract_city(venue) or guess_city(venue),
         lat=_f(show.get("latitude")),
         lng=_f(show.get("longitude")),
         organizer=organizer,
         category=CATEGORY_NAMES.get(cat, cat),
         priceText=(show.get("price") or "").strip(),
-        onSales=(show.get("onSales") or "UNKNOWN").strip() or "UNKNOWN",
+        # 來源的 onSales 意思是「有沒有售票」(收費展),不是「開賣了沒」。照抄會讓 app 在
+        # N→Y 時誤發「開賣了」,所以一律 UNKNOWN;票價資訊仍在 priceText。
+        onSales="UNKNOWN",
         openTime=open_t,
         closeTime=close_t,
         ticketUrl=(e.get("webSales") or "").strip(),
         officialUrl=(e.get("sourceWebPromote") or "").strip(),
-        imageUrl=(e.get("imageUrl") or "").strip(),
+        imageUrl=_image_url(e.get("imageUrl")),
         descriptionShort=truncate(strip_html(e.get("descriptionFilterHtml") or "")),
     )]
+
+
+_DOUBLE_PREFIX_RE = re.compile(r"^https?://[^/]*?(https?://.+)$")
+
+
+def _image_url(raw) -> str:
+    """來源常把完整網址又接在站台前綴後面:https://cloud.culture.twhttps://cloud.culture.tw/…
+    只處理「主機名稱後面緊接著 http」這種重複前綴,查詢字串裡帶網址的正常連結不動;
+    相對路徑補上站台。"""
+    u = (raw or "").strip()
+    m = _DOUBLE_PREFIX_RE.match(u)
+    if m:
+        u = m.group(1)
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith("/"):
+        return SITE + u
+    return u
