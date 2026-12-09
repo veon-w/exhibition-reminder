@@ -1,0 +1,51 @@
+# Android 單元測試(提醒規則、篩選、匯入匯出…)。
+# 只在 android/ 有變動時跑;bot 每天的資料 commit 只動 data/,不會觸發。
+# release.ps1 發佈前也會在本機跑一次(testReleaseUnitTest),這裡是 push 之後的第二道防線。
+name: android-tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/android-tests.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - ".github/workflows/android-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # Gradle 9 需要 JDK 17 以上;本機用的 Android Studio jbr 是 21,這裡對齊
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      # 沒有 keystore.properties 時 build.gradle.kts 會改用 debug 金鑰,單元測試不受影響
+      - name: Unit tests
+        working-directory: android
+        run: |
+          chmod +x gradlew   # gradlew 在 git 裡沒有執行權限(100644)
+          ./gradlew :app:testDebugUnitTest --console=plain
+
+      - name: Upload test report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-unit-test-report
+          path: android/app/build/reports/tests/

@@ -2,8 +2,14 @@ package com.exporeminder.ui
 
 import android.app.Application
 import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import com.exporeminder.data.SettingsStore
 import com.exporeminder.data.SyncRepository
 import com.exporeminder.data.db.AppDatabase
@@ -12,14 +18,21 @@ import com.exporeminder.data.db.FollowEntity
 import com.exporeminder.sync.SyncWorker
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -120,7 +133,10 @@ data class ExhibitionRow(
     val udnHint: String?,
     val saleDisplay: String?,
     val distanceKm: Double?,   // 距離排序開啟且有座標才有
-)
+) {
+    /** 閉展日只是登錄佔位值(文化部年度登錄 12/31、常設展):不顯示閉展倒數、不發閉展提醒。 */
+    val provisional: Boolean get() = ex.endDateProvisional
+}
 
 data class UiState(
     val rows: List<ExhibitionRow> = emptyList(),
@@ -134,13 +150,22 @@ data class UiState(
     val acgOnly: Boolean = false,
     val distanceMode: Boolean = false,
     val hasLocation: Boolean = false,
-    val detailRow: ExhibitionRow? = null,   // 通知點進來要開的詳情
+    val detailRow: ExhibitionRow? = null,   // 目前開著的詳情(清單點擊或通知點進來)
+    val detailUdnLinks: List<ExhibitionEntity> = emptyList(),  // 詳情那檔展在 udn 的同檔售票
     val settings: SettingsStore.Settings? = null,
-    val dataStale: Boolean = false,
+    val serverStaleDays: Long? = null,      // 伺服器資料超過 2 天沒更新時的天數
     val locationNotice: String? = null,     // 「離我近」失敗或使用快取位置時的說明
     // 有任何篩選/搜尋生效中。清單為空時用來區分「篩選到沒有」和「根本還沒資料」。
     val filtersActive: Boolean = false,
-)
+    val filterSummary: List<String> = emptyList(),   // 生效中的篩選(給使用者看的說明)
+    val loaded: Boolean = false,            // false = 資料庫還沒讀完,不要顯示「沒有資料」
+    val syncing: Boolean = false,           // 「立即同步」/首次同步正在跑
+    val showUpdateBanner: Boolean = false,  // 有新版、而且使用者沒關掉這個版本的橫幅
+) {
+    val syncError: String get() = settings?.lastSyncError.orEmpty()
+    // 從來沒成功抓到資料(資料產生時間只在成功時寫入;失敗的同步也會寫「上次同步」)
+    val neverSynced: Boolean get() = settings?.lastGeneratedAt.isNullOrEmpty()
+}
 
 private data class Filters(
     val tab: Tab, val query: String, val kind: Kind, val cities: Set<String>,
@@ -166,6 +191,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val detailId = MutableStateFlow<String?>(null)
     private val locationNotice = MutableStateFlow<String?>(null)
 
+    /**
+     * 搜尋框的內容(含輸入法組字狀態)。放在 Compose state 而不是走 Flow:TextField 的值必須
+     * 同步更新,繞一圈非同步的 state 會讓游標亂跳、吃字。篩選用的 query 另外存。
+     */
+    var searchField by mutableStateOf(TextFieldValue(""))
+        private set
+
+    private val syncing = WorkManager.getInstance(app)
+        .getWorkInfosForUniqueWorkFlow(SyncWorker.NOW)
+        .map { infos -> infos.any { it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED } }
+        .onStart { emit(false) }
+        .distinctUntilChanged()
+
     init {
         // 有內建網址時,第一次開啟就先抓一次,不用等 24h 週期任務或使用者自己按「立即同步」
         viewModelScope.launch {
@@ -189,15 +227,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    val state = combine(
+    private data class DbSnapshot(
+        val exhibitions: List<ExhibitionEntity>,
+        val follows: List<FollowEntity>,
+        val links: List<com.exporeminder.data.db.SuggestedLinkEntity>,
+    )
+
+    private val dbSnapshot = combine(
         db.exhibitionDao().observeAll(),
         db.followDao().observeAll(),
         db.suggestedLinkDao().observeAll(),
-        filters,
-        settingsStore.settings,
-    ) { exhibitions, follows, links, f, cfg ->
+    ) { e, fo, l -> DbSnapshot(e, fo, l) }
+
+    val state = combine(dbSnapshot, filters, settingsStore.settings, syncing) { snap, f, cfg, isSyncing ->
+        val exhibitions = snap.exhibitions
         val today = LocalDate.now(SyncRepository.TAIPEI)
-        val followById = follows.associateBy { it.exhibitionId }
+        val followById = snap.follows.associateBy { it.exhibitionId }
         val byId = exhibitions.associateBy { it.id }
 
         fun futureSaleText(ex: ExhibitionEntity): String? = ex.saleStartAt
@@ -206,7 +251,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ?.format(DateTimeFormatter.ofPattern("MM/dd HH:mm"))
 
         val udnHint = mutableMapOf<String, String>()
-        for (l in links) {
+        val udnLinks = mutableMapOf<String, MutableList<ExhibitionEntity>>()
+        for (l in snap.links) {
             val pair = listOf(l.idA, l.idB)
             val udn = pair.firstOrNull { it.startsWith("udn:") } ?: continue
             val other = pair.first { it != udn }
@@ -214,6 +260,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 udnHint[other] = futureSaleText(udnEx)
                     ?.let { "🎫 udn 同名檔期 $it 開賣" }
                     ?: "🎫 udn 有同名檔期售票中"
+                udnLinks.getOrPut(other) { mutableListOf() } += udnEx
             }
         }
 
@@ -222,7 +269,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val start = runCatching { LocalDate.parse(ex.startDate) }.getOrNull()
             val notStarted = start?.isAfter(today) == true
             val follow = followById[ex.id]
-            val dist = if (f.location != null && ex.lat != null && ex.lng != null)
+            // 距離只在「離我近」開著時算;關掉之後卡片上不該還掛著距離
+            val dist = if (f.distanceMode && f.location != null && ex.lat != null && ex.lng != null)
                 haversineKm(f.location.first, f.location.second, ex.lat, ex.lng) else null
             return ExhibitionRow(
                 ex = ex,
@@ -239,16 +287,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         val kindPrefs = Kind.parsePrefs(cfg.kindPrefs)
         val hiddenKinds = kindPrefs.filter { !it.second }.map { it.first }
+        val tokens = searchTokens(f.query)
         val candidates = exhibitions.asSequence()
             .filter { f.tab != Tab.FOLLOWED || it.id in followById }
+            // 「全部」分頁不顯示來源已下架、又沒人追蹤的(例如 udn 的測試商品);追蹤中的照常顯示
+            .filter { f.tab == Tab.FOLLOWED || it.removedAt == null || it.id in followById }
             .filter { ex -> f.tab == Tab.FOLLOWED || hiddenKinds.none { it.matches(ex) } }
             .filter { f.kind.matches(it) }
             .filter { !f.freeOnly || isFreeEntry(it) }
             .filter { !f.acgOnly || isAcgEvent(it) }
-            .filter {
-                f.query.isEmpty() || it.title.contains(f.query, true) ||
-                    it.venueName.contains(f.query, true) || it.city.contains(f.query, true)
-            }
+            .filter { matchesSearch(it, tokens) }
             .filter { ex ->
                 runCatching { LocalDate.parse(ex.endDate) }.getOrNull()
                     ?.let { !it.isBefore(today) } ?: true
@@ -268,34 +316,69 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 距離模式:純按離我遠近,沒座標的沉到最後
             filtered.sortedWith(compareBy(nullsLast()) { it.distanceKm }).toList()
         } else {
-            // 進行中在前、按結束日近的優先;未開展在後、按開展日早的優先
+            // 進行中在前、按結束日近的優先(閉展日只是佔位值的長期展排在有真正閉展日的後面);
+            // 未開展在後、按開展日早的優先
             filtered.sortedWith(compareBy(
                 { it.notStarted },
+                { !it.notStarted && it.provisional },
                 { if (it.notStarted) it.ex.startDate else it.ex.endDate },
             )).toList()
         }
 
-        val stale = cfg.lastGeneratedAt.isNotEmpty() && runCatching {
-            LocalDateTime.parse(
-                cfg.lastGeneratedAt, DateTimeFormatter.ISO_OFFSET_DATE_TIME
-            ).toLocalDate().isBefore(today.minusDays(2))
-        }.getOrDefault(false)
+        val staleDays = cfg.lastGeneratedAt.takeIf { it.isNotEmpty() }?.let { g ->
+            runCatching {
+                val generated = OffsetDateTime.parse(g, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+                    .atZoneSameInstant(SyncRepository.TAIPEI).toLocalDate()
+                ChronoUnit.DAYS.between(generated, today)
+            }.getOrNull()
+        }?.takeIf { it > 2 }
 
         val detailRow = f.detailId?.let { byId[it] }?.let(::toRow)
 
-        // 「追蹤中」分頁本身不算篩選 —— 沒有追蹤任何展時要顯示的是「去追蹤」而不是「清除篩選」
-        val filtersActive = f.query.isNotEmpty() || f.kind != Kind.ALL ||
-            f.cities.isNotEmpty() || f.freeOnly || f.acgOnly || f.distanceMode
+        // 「追蹤中」分頁本身不算篩選 —— 沒有追蹤任何展時要顯示的是「去追蹤」而不是「清除篩選」。
+        // 「離我近」只是排序,不會讓結果變少,所以也不算。
+        val summary = buildList {
+            if (f.query.isNotBlank()) add("搜尋「${f.query.trim()}」")
+            if (f.kind != Kind.ALL) add("類別「${f.kind.label}」")
+            if (f.acgOnly) add("漫展/ACG")
+            if (f.cities.isNotEmpty()) add("地區(${f.cities.size})")
+            if (f.freeOnly) add("免費")
+        }
 
         UiState(
-            rows, f.tab, f.query, f.kind, kindPrefs, f.cities, cityOptions,
-            f.freeOnly, f.acgOnly, f.distanceMode, f.location != null, detailRow, cfg, stale,
-            f.locationNotice, filtersActive,
+            rows = rows, tab = f.tab, query = f.query, kind = f.kind, kindPrefs = kindPrefs,
+            selectedCities = f.cities, cityOptions = cityOptions,
+            freeOnly = f.freeOnly, acgOnly = f.acgOnly, distanceMode = f.distanceMode,
+            hasLocation = f.location != null,
+            detailRow = detailRow,
+            detailUdnLinks = detailRow?.let { udnLinks[it.ex.id] }.orEmpty(),
+            settings = cfg, serverStaleDays = staleDays,
+            locationNotice = f.locationNotice,
+            filtersActive = summary.isNotEmpty(), filterSummary = summary,
+            loaded = true, syncing = isSyncing,
+            showUpdateBanner = cfg.updateAvailable && cfg.dismissedVersionCode != cfg.latestVersionCode,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState())
+    }
+        // 篩選、排序約 600 筆:以前每按一個鍵都在主執行緒整個重算
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState())
 
     fun setTab(t: Tab) { tab.value = t }
-    fun setQuery(q: String) { query.value = q }
+    fun setQuery(q: String) {
+        searchField = TextFieldValue(q)
+        query.value = q
+    }
+
+    /** 搜尋框輸入。注音組字中(還沒選字)先不篩選,選完字才套用。 */
+    fun onSearchChange(v: TextFieldValue) {
+        searchField = v
+        val composing = v.composition?.let { c ->
+            val start = c.min.coerceIn(0, v.text.length)
+            val end = c.max.coerceIn(0, v.text.length)
+            v.text.substring(start, end)
+        }
+        if (composing == null || !isBopomofoComposition(composing)) query.value = v.text
+    }
     fun setKind(k: Kind) { kind.value = k }
     fun setFreeOnly(v: Boolean) { freeOnly.value = v }
     fun setAcgOnly(v: Boolean) { acgOnly.value = v }
@@ -325,6 +408,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 「追蹤中」分頁不動 —— 那是使用者當下的位置,不是篩選條件。
      */
     fun clearFilters() {
+        searchField = TextFieldValue("")
         query.value = ""
         kind.value = Kind.ALL
         cities.value = emptySet()
@@ -366,13 +450,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun saveSettings(url: String, first: Int, second: Int, saleDays: Int) = viewModelScope.launch {
+    /** 存網址並立刻用新網址同步(以前存了網址不會同步,「立即同步」還會用舊網址)。 */
+    fun saveJsonUrlAndSync(url: String) = viewModelScope.launch {
         settingsStore.setJsonUrl(url)
-        settingsStore.setClosingDays(first, second)
-        settingsStore.setSaleNoticeDays(saleDays)
+        SyncWorker.syncNow(getApplication(), replace = true)
     }
 
+    /** 數字欄位改了就存(呼叫端已驗證:first > second ≥ 1)。 */
+    fun saveClosingDays(first: Int, second: Int) = viewModelScope.launch {
+        settingsStore.setClosingDays(first, second)
+    }
+
+    fun saveSaleNoticeDays(days: Int) = viewModelScope.launch { settingsStore.setSaleNoticeDays(days) }
+
+    fun savePreOpenDays(days: Int) = viewModelScope.launch { settingsStore.setPreOpenDays(days) }
+
+    fun dismissUpdate(versionCode: Int) = viewModelScope.launch { settingsStore.dismissUpdate(versionCode) }
+
     fun syncNow() = SyncWorker.syncNow(getApplication())
+
+    /** 回到 app 時:錯過了 09:00 的評估(手機關機、鬧鐘沒跑)就補跑一次。 */
+    fun catchUpIfNeeded() = viewModelScope.launch { SyncWorker.catchUpIfNeeded(getApplication()) }
 
     /** 匯出追蹤清單成 JSON(換手機用)。回傳筆數,-1 = 失敗。 */
     fun exportFollows(uri: Uri, onDone: (Int) -> Unit) = viewModelScope.launch {

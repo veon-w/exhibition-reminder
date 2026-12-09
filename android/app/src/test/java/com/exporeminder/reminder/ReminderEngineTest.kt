@@ -16,6 +16,7 @@ class ReminderEngineTest {
         end: String,
         removedAt: String? = null,
         saleStartAt: String? = null,
+        provisional: Boolean = false,
     ) = ExhibitionEntity(
         id = id, source = id.substringBefore(":"), title = "展$id",
         startDate = start, endDate = end,
@@ -24,6 +25,7 @@ class ReminderEngineTest {
         openTime = null, closeTime = "17:00", lat = null, lng = null,
         ticketUrl = "", officialUrl = "",
         imageUrl = "", descriptionShort = "", removedAt = removedAt,
+        endDateProvisional = provisional,
     )
 
     // 週一,避免混入 R4
@@ -77,21 +79,24 @@ class ReminderEngineTest {
     }
 
     @Test
-    fun `閉展當天仍發 R2_SECOND_隔天不發`() {
+    fun `閉展當天發 R2_LAST_隔天不發`() {
+        // 舊版在最後一天發的是 R2_SECOND(而且通常在前三天就已發過,「今天結束」幾乎看不到);
+        // 現在最後一天是獨立的 R2_LAST
         val today = engine.evaluate(monday, listOf(ex(start = "2026-01-01", end = "2026-08-03")), emptyList())
-        assertEquals(listOf("R2_SECOND"), today.map { it.ruleKey })
-        // 當天不寫「剩 0 天」,寫「今天結束」+ 閉館時間
-        assertTrue(today[0].message.contains("今天結束"))
+        assertEquals(listOf("R2_LAST"), today.map { it.ruleKey })
+        // 當天不寫「剩 0 天」,寫「今天最後一天」+ 閉館時間
+        assertTrue(today[0].title.contains("今天最後一天"))
         assertTrue(today[0].message.contains("開放至 17:00"))
         val ended = engine.evaluate(monday, listOf(ex(start = "2026-01-01", end = "2026-08-02")), emptyList())
         assertTrue(ended.isEmpty())
     }
 
     @Test
-    fun `短展同日命中多規則_只發最緊急`() {
-        // 今天開展、後天閉展:R1 和 R2_SECOND 同時命中 → 只發 R2_SECOND
+    fun `三天短展開展日發R1_不發快結束了`() {
+        // 舊版:今天開展、後天閉展 → 發「快結束了」(開展第一天就說快結束,而且 R1 永遠發不出來)。
+        // 現在 R2_SECOND 的窗口必須在 R1 窗口之後,短展開展日只發 R1。
         val out = engine.evaluate(monday, listOf(ex(start = "2026-08-03", end = "2026-08-05")), emptyList())
-        assertEquals(listOf("R2_SECOND"), out.map { it.ruleKey })
+        assertEquals(listOf("R1"), out.map { it.ruleKey })
     }
 
     @Test
@@ -151,7 +156,7 @@ class ReminderEngineTest {
         val out = engine.evaluate(
             sunday,
             listOf(
-                ex(id = "moc:a", start = "2026-08-08", end = "2026-12-31"), // 本週開展
+                ex(id = "moc:a", start = "2026-08-10", end = "2026-12-31"), // 7 天內開展
                 ex(id = "moc:b", start = "2026-01-01", end = "2026-08-20"), // 兩週內閉展
             ),
             emptyList(),

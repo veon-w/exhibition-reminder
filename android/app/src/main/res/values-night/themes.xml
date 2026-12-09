@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 系統深色模式下冷啟動的視窗底色。少了這份,深色模式開 app 會先閃一下白底。 -->
+<resources>
+    <style name="Theme.ExpoReminder" parent="android:Theme.Material.NoActionBar" />
+</resources>

@@ -7,9 +7,13 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import com.exporeminder.data.SyncRepository
-import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZonedDateTime
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 每日 09:00(台北)精確鬧鐘,喚醒後跑同步+提醒評估,再排下一天。
@@ -44,19 +48,47 @@ object AlarmScheduler {
         )
 }
 
-/** 鬧鐘響 → 丟給 SyncWorker(它離線也會用快取評估提醒)→ 排明天。 */
+/** receiver 裡的短工作用;goAsync 給的時間有限,所以每段都要有逾時。 */
+private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/**
+ * 鬧鐘響 → 先用本地資料直接評估提醒(只讀 DB,一秒內完成)→ 再排一個同步工作抓新資料 → 排明天。
+ * 以前只丟一個一般的 WorkManager 工作:Doze 期間它要等到維護窗口才跑,09:00 的提醒可能拖到中午。
+ */
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        SyncWorker.syncNow(context)
-        AlarmScheduler.schedule(context)
+        val app = context.applicationContext
+        AlarmScheduler.schedule(app)
+        val pending = goAsync()
+        receiverScope.launch {
+            try {
+                withTimeoutOrNull(8_000) { SyncRepository(app).evaluateOnly() }
+            } catch (_: Exception) {
+                // 評估失敗也要讓下面的同步照排;同步完會再評估一次
+            } finally {
+                SyncWorker.syncNow(app)
+                pending.finish()
+            }
+        }
     }
 }
 
-/** 重開機後鬧鐘會消失,開機時重排。 */
+/** 重開機或 app 更新後鬧鐘會消失:重排;若今天的提醒還沒評估(錯過 09:00)就補跑。 */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            AlarmScheduler.schedule(context)
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
+            intent.action != Intent.ACTION_MY_PACKAGE_REPLACED
+        ) return
+        val app = context.applicationContext
+        AlarmScheduler.schedule(app)
+        val pending = goAsync()
+        receiverScope.launch {
+            try {
+                withTimeoutOrNull(5_000) { SyncWorker.catchUpIfNeeded(app) }
+            } catch (_: Exception) {
+            } finally {
+                pending.finish()
+            }
         }
     }
 }

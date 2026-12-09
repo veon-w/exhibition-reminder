@@ -9,15 +9,25 @@
   - 開拓動漫(f-2.com.tw):FF 開拓動漫祭、PF、RF 模型創作祭、駁二動漫祭 + 動漫歌手來台公演
   - CWT(comicworld.com.tw):台灣同人誌販售會台北/台中/高雄場
 - **提醒(Android app 本地通知,不需要任何伺服器帳號)**
-  - 開展日提醒
-  - 閉展前 14 天、3 天提醒(天數可調;順序填反會自動交換,不會靜默失效)
-  - 開賣提醒:追蹤的展在 udn 出現同名檔期就通知;有開賣時間的檔期開賣前 N 天預告(可調)
-  - 每週日摘要:本週新開展 + 兩週內閉展
+  - 開展前提醒「明天開始」(預設前 1 天,可調 0–30 天,0 = 關閉)
+  - 開展日提醒;一天的活動是「今天舉辦」
+  - 閉展前 14 天、3 天提醒(天數可調;設定頁會擋下順序填反的值),最後一天再提醒「今天最後一天」(有閉館時間就附上)
+    - 「剩 N 天」「快結束了」只在開展之後才發;展期太短塞不下的(同人場、演唱會、三四天的商展)就不發。
+      不會再出現「開展前就說快結束」或「活動結束後才說開展了」
+    - 長期展(文化部年度登錄的 12/31、常設展)的閉展日只是登錄期限,不發閉展提醒,卡片顯示「長期展・年底可能續展」
+  - 同一檔展一天最多一則日期提醒,挑最緊急的;當天被取代的不會事後補發
+  - 開賣提醒:追蹤的展在 udn 出現同名檔期就通知(附「購票頁」按鈕);有開賣時間的檔期開賣前 N 天預告(可調)
+  - 每週日摘要:7 天內開展 + 兩週內閉展(不含長期展)
+  - 安靜時段:22:00–08:00 不發日期提醒,留到早上;開賣通知照發但不出聲
   - 提醒只針對按 ★ 追蹤的展覽;單檔可靜音
-  - 可靠性:每日 09:00 鬧鐘(非純背景任務)+ 首啟引導加入省電白名單,對抗三星/小米激進省電;
+  - 可靠性:每日 09:00 鬧鐘(非純背景任務)+ 首啟引導加入省電白名單,對抗三星/小米激進省電。
+    鬧鐘響時先用手機上已有的資料評估提醒,不必等網路;錯過 09:00(關機、鬧鐘沒跑)的話,
+    打開 app、重開機或更新 app 時會補跑。
     Android 12/12L 若系統未允許「鬧鐘與提醒」,設定頁會提示並提供一鍵前往開啟
 - **其他功能**:類別排序與顯示設定、地區複選篩選、免費入場篩選、**漫展/ACG 篩選**、離我近排序、
-  一鍵加入行事曆、通知點擊直達展覽詳情、追蹤清單匯出/匯入(換手機)、亮/暗主題
+  搜尋(臺/台、全形半形通用,空白分隔多個關鍵字,也比對地址與主辦單位)、
+  一鍵加入行事曆、通知點擊直達展覽詳情、追蹤清單匯出/匯入(換手機)、亮/暗主題、
+  app 內新版提示(v1.2 起,見下方「data/app-version.json」與 [RELEASE.md](RELEASE.md))
 
 「離我近」按下去會**主動取一次目前位置**(不是只看上次快取)。取不到時會說明原因
 (定位關閉、沒有權限、暫時拿不到),不再像以前那樣按了完全沒反應。只用約略定位
@@ -38,7 +48,7 @@
 ## 架構
 
 ```
-GitHub Actions(每天 08:00)
+GitHub Actions(每天清晨 04:17)
   └─ scraper/scrape.py 抓五個來源
        └─ commit → data/exhibitions.json(單一靜態檔)
                         ↑
@@ -136,13 +146,15 @@ APK 在 `android/app/build/outputs/apk/release/app-release.apk`,傳到手機安�
 換金鑰簽的 APK 無法直接覆蓋安裝,得先解除安裝、追蹤清單也會跟著消失):
 
 ```powershell
-# Windows PowerShell(換行符號是反引號 `,不是反斜線)
+# Windows PowerShell,在 android/ 目錄下執行(換行符號是反引號 `,不是反斜線)
+New-Item -ItemType Directory -Force keystore | Out-Null   # keytool 不會自己建資料夾
 keytool -genkeypair -keystore keystore/release.jks -alias exporeminder `
   -keyalg RSA -keysize 2048 -validity 10000
 ```
 
 ```bash
-# Linux / macOS / Git Bash
+# Linux / macOS / Git Bash,在 android/ 目錄下執行
+mkdir -p keystore   # keytool 不會自己建資料夾
 keytool -genkeypair -keystore keystore/release.jks -alias exporeminder \
   -keyalg RSA -keysize 2048 -validity 10000
 ```
@@ -173,14 +185,15 @@ app 會在設定頁顯示提示與「開啟鬧鐘與提醒權限」按鈕(API 33
 
 1. 開啟 app → 允許通知權限,並依提示把 app 加入省電白名單(否則每日提醒會被系統擋掉)
 2. 步驟 4 有填 `DEFAULT_JSON_URL` 的話這步跳過,開啟就會自動同步;
-   沒填就到設定頁貼上步驟 3 的資料網址 → 按「立即同步」(主題亮/暗色也在設定頁選)
+   沒填就到設定頁貼上步驟 3 的資料網址 → 按「儲存並同步」(主題亮/暗色也在設定頁選)
 3. 在清單勾選你有興趣的展覽(可用類別 chips、「地區」展開複選縣市、關鍵字搜尋過濾),完成
 
 ## 日常維運
 
 - **不用做任何事**。Actions 每天自動跑,app 每天自動同步
-- 爬蟲壞了(來源網站改版)會**亮紅燈**:workflow 最後一步會讀 `sourceStatus`,只要有來源不是 `ok`
-  就讓該次執行失敗(部分失敗會先把檔案 commit 上去,才判紅燈,所以不會白跑一天)。
+- 爬蟲壞了(來源網站改版)會**亮紅燈**:workflow 自己接住 `scrape.py` 的退出碼(見下表),
+  全部失敗時直接紅;部分失敗會先把檔案 commit 上去,最後一步讀 `sourceStatus` 再判紅燈,所以不會白跑一天。
+  (以前用 `continue-on-error`,那會讓所有來源都失敗時反而亮綠燈)
   修 `scraper/expo_scraper/sources/` 下對應檔案後 push 即可,app 不用重裝
 - `sourceStatus` 會標 `stale`,但**app 不會為單一來源失敗跳警示** —— app 的「資料超過 2 天未更新」
   看的是 `generatedAt`,來源掛掉時它照樣每天更新,所以那個警示不會亮。來源狀態只在設定頁以原始
@@ -189,8 +202,18 @@ app 會在設定頁顯示提示與「開啟鬧鐘與提醒權限」按鈕(API 33
   (workflow 會把它們當參數傳,預設 `6,17` = 展覽+演唱會、`231,205` = 展覽+演唱會)。
   想加古典/管弦音樂會設 `6,17,1`,udn 親子展加 `129`
 - 大型流行演唱會(拓元/KKTIX 售票的小巨蛋等級)不在資料源內,文化部收錄的以中小型為主
-- 同人場(ff/cwt)兩個官網只掛「未來場次」,過去的場次會從頁面消失。reconcile 會把消失的
-  標 `removedAt` 保留 60 天,不會直接刪掉,所以追蹤中的展不會無聲蒸發
+- **下架與保留期**(`reconcile.py`):
+  - 還沒結束的展從來源消失,**連續兩次**沒抓到才標 `removedAt`(文化部的資料時有時無,只缺一次就標會一直誤報);
+    標了之後保留 60 天,不會直接刪掉,所以追蹤中的展不會無聲蒸發
+  - 已經閉展、被來源自己濾掉的不算下架(不標 `removedAt`)
+  - 閉展超過 30 天一律移出檔案,**本次有抓到的也一樣**(世貿檔期表會留著整年的舊展)
+- **身分延續**:app 的追蹤綁在 `id` 上,`id` 一變追蹤就無聲斷掉,所以 reconcile 會盡量沿用舊 `id`:
+  - 世貿/南港:`sourceId` 是檔期表 more 連結的站內 id,主辦方改名、改期都不會變。
+    改用站內 id 之前的資料,`id` 是「展名+起日」雜湊,會自動對回來,不會斷
+  - 文化部:長期展、常設展按年度重新登錄(12/31 截止,隔年 1/1 換新編號續登)。同名、同場館、
+    跨年銜接的兩筆會**合併成一筆**,沿用舊 `id`,展期接起來(閉展日變成真正的那天)
+  - 開拓動漫改網址時,同名且檔期重疊就沿用舊 `id`
+  - 世貿檔期表在 1 月仍會抓前一年第 4 季,跨年的展(12/31~1/4)不會在展期中被當成下架
 
 ### 爬蟲的退出碼
 
@@ -223,14 +246,19 @@ app 會在設定頁顯示提示與「開啟鬧鐘與提醒權限」按鈕(API 33
   // stale = 該源本次失敗、沿用前次
   "sourceStatus": {"moc": "ok", "twtc": "ok", "udn": "ok", "ff": "ok", "cwt": "ok"},
   "exhibitions": [{
-    "id": "moc:5b3dd5…",        // 穩定識別碼,app 訂閱綁這個
+    "id": "moc:5b3dd5…",        // 穩定識別碼,app 訂閱綁這個。為了不斷追蹤會沿用舊 id,
+                                //   所以不一定等於 source:sourceId(見「身分延續」)
     "source": "moc|twtc|udn|ff|cwt",
-    "sourceId": "5b3dd5…",      // 該來源自己的 id(重抓/對帳用)
+    "sourceId": "5b3dd5…",      // 該來源目前的原生鍵(twtc 是站內 id)
     "title": "…", "startDate": "2026-08-04", "endDate": "2028-12-31",
+    "endDateProvisional": false, // true = 閉展日只是登錄期限(文化部年度登錄的 12/31、常設展),
+                                 //   不是真的閉展日;app 不發閉展提醒
     "venueName": "…", "address": "…", "city": "臺中市", "lat": 24.15, "lng": 120.66,
     "organizer": "…", "category": "展覽|商展|同人展|演唱會",
-    "priceText": "全票100元…", "onSales": "Y|N|UNKNOWN",
-    "saleStartAt": null,        // 開賣時間(ISO,只有 udn 有);開賣前 N 天提醒靠這個
+    "priceText": "全票100元…",
+    "onSales": "Y|N|UNKNOWN",   // 「開賣了沒」。文化部的原始值是「有沒有售票」,意思不同,一律輸出 UNKNOWN
+    "saleStartAt": null,        // 開賣時間(ISO);開賣前 N 天提醒靠這個。只有 udn「還沒開賣」的檔期會有,
+                                //   其他來源一律 null(udn 這個格式至今沒遇過實際樣本,遇到時才會驗證)
     "saleStartText": "",        // 開賣時間的原文(無法解析成時間時保留顯示用)
     "openTime": "09:00", "closeTime": "17:00",   // 開放時間,閉展當天提醒會顯示
     "ticketUrl": "…", "officialUrl": "…", "imageUrl": "…",
@@ -243,10 +271,35 @@ app 會在設定頁顯示提示與「開啟鬧鐘與提醒權限」按鈕(API 33
 }
 ```
 
+新增欄位一律「加欄位、有預設值」:app 用 `ignoreUnknownKeys` 解析,舊版 app 讀新資料不會壞。
+在大家都換到有更新提示的版本之前,不要改 `schemaVersion`,否則舊版 app 會全部停在「請更新」。
+
+### data/app-version.json(app 內的更新提示)
+
+由 `release.ps1` 發佈時寫入(爬蟲不會碰它),放在 `exhibitions.json` 旁邊。app(v1.2 起)每天同步後讀取,
+`versionCode` 比自己新就提示下載:
+
+```jsonc
+{
+  "versionCode": 3,
+  "versionName": "1.2",
+  "url": "https://github.com/veon-w/exhibition-reminder/releases/tag/v1.2",  // 點「下載」開啟這裡
+  "notes": "修正短期活動的提醒順序",
+  "publishedAt": "2026-12-11T10:00:00+08:00"
+}
+```
+
 ## 開發
 
 > **要出更新版(改功能後重新打包 APK)看 [RELEASE.md](RELEASE.md)**,那裡有完整流程與地雷清單。
-> 一鍵版本:`.\release.ps1`(自動遞增版號、建置、驗簽章、安裝、推送)。
+> 一鍵版本:`.\release.ps1 -VersionName 1.2 -Notes "…"`(檢查工作區、遞增版號、跑測試、建置、驗簽章、
+> 安裝、只 commit 版本檔並推送、打 tag、發佈 app 內的更新提示)。
+
+新環境 clone 下來先跑一次(啟用 `.githooks/pre-commit`,commit 前檢查 git 身分;這是本機設定,不會跟著 repo 走):
+
+```bash
+git config --local core.hooksPath .githooks
+```
 
 scraper 跨平台,Windows / Linux / macOS 指令相同(Windows 若 `python` 指到 Store 版
 可改用 `py -3`):
@@ -273,6 +326,9 @@ cd android
 .\gradlew.bat :app:testDebugUnitTest     # Windows
 ./gradlew :app:testDebugUnitTest         # Linux / macOS / Git Bash
 ```
+
+`android/` 有變動的 push 和 PR,GitHub Actions 的 `android-tests` 會自動跑同一組測試;
+`release.ps1` 發佈前也會先跑過才建置。
 
 新增資料源:在 `scraper/expo_scraper/sources/` 加一個模組,實作
 `fetch(session) -> list[Exhibition]`,再到 `scrape.py` 的 `jobs` 掛上去

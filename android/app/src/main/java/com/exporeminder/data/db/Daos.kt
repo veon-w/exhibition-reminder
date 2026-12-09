@@ -22,12 +22,21 @@ interface ExhibitionDao {
     @Query("SELECT * FROM exhibition WHERE id IN (SELECT exhibitionId FROM follow WHERE muted = 0)")
     suspend fun followed(): List<ExhibitionEntity>
 
-    /** 同步後清掉 JSON 已不存在的展覽,但追蹤中的保留(提醒續用最後已知資料)。 */
+    @Query("SELECT id FROM exhibition")
+    suspend fun allIds(): List<String>
+
+    /**
+     * 刪掉指定的展覽,但追蹤中的保留(提醒續用最後已知資料)。
+     *
+     * 以前是 `NOT IN (:keepIds)` 一次帶入整份 feed 的 id:每個 id 佔一個 SQL 參數,
+     * Android 8–11(SQLite < 3.32)上限 999 個,feed 一超過就整次同步失敗。
+     * 現在由呼叫端算出「該刪的 id」,分批呼叫(每批遠低於上限)。
+     */
     @Query(
-        "DELETE FROM exhibition WHERE id NOT IN (:keepIds) " +
+        "DELETE FROM exhibition WHERE id IN (:ids) " +
             "AND id NOT IN (SELECT exhibitionId FROM follow)"
     )
-    suspend fun deleteAbsentExcept(keepIds: List<String>)
+    suspend fun deleteUnfollowed(ids: List<String>)
 
     @Query("SELECT * FROM exhibition WHERE id = :id")
     suspend fun byId(id: String): ExhibitionEntity?
@@ -63,6 +72,10 @@ interface FollowDao {
 interface NotificationLogDao {
     @Query("SELECT COUNT(*) FROM notification_log WHERE ruleKey = :ruleKey AND refKey = :refKey")
     suspend fun count(ruleKey: String, refKey: String): Int
+
+    /** 整本帳本(很小,幾百筆):評估前一次讀進記憶體,引擎才能「先濾掉已發的再挑」。 */
+    @Query("SELECT * FROM notification_log")
+    suspend fun all(): List<NotificationLogEntity>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(log: NotificationLogEntity)

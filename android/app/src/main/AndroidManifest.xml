@@ -35,6 +35,8 @@
         <receiver android:name=".sync.BootReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <!-- app 更新後重排鬧鐘;不必等使用者打開 app -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
     </application>

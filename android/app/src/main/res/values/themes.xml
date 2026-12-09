@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 亮色版(深色版在 values-night)。狀態列/導覽列的顏色與圖示深淺由 MainActivity 的
+     enableEdgeToEdge 依 app 內的主題設定決定,這裡只負責冷啟動那一瞬間的視窗底色。 -->
 <resources>
     <style name="Theme.ExpoReminder" parent="android:Theme.Material.Light.NoActionBar" />
 </resources>

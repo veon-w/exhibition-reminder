@@ -30,6 +30,10 @@ data class ExhibitionEntity(
     val imageUrl: String,
     val descriptionShort: String,
     val removedAt: String?,              // 來源已移除的標記,提醒續用最後已知日期
+    // 閉展日只是登錄上的佔位值(文化部年度登錄的 12/31、常設展)。true 時不發閉展提醒、
+    // 不顯示閉展倒數。DB v5 新增;舊資料與舊版爬蟲的 JSON 沒有這欄,一律當 false。
+    @ColumnInfo(defaultValue = "0")
+    val endDateProvisional: Boolean = false,
 )
 
 @Entity(tableName = "follow")
@@ -42,8 +46,11 @@ data class FollowEntity(
 
 /**
  * 已發送提醒的帳本,防重複 + 判斷補發。
- * refKey 規則:R1/R3=展覽id(R3 另帶事件簽名)、R2=「id:當時endDate」(改期自動產生新 key 可重發)、
- * R4=ISO 週(如 2026-W32)。
+ * refKey 規則:R1/R3=展覽id(R3 另帶事件簽名)、R2_*=「id:當時endDate」(改期自動產生新 key 可重發)、
+ * R0=「id:當時startDate」、R4=ISO 週(如 2026-W32)。
+ *
+ * 帳本裡也會有「被取代」的紀錄:同一天同一檔展有更緊急的規則送出時,當天也命中、
+ * 但優先序較低的規則一併記帳(例如兩天的展最後一天送了 R2_LAST,R1 就不該在之後補發)。
  *
  * ruleKey 務必「與使用者設定值無關」:去重鍵是 (ruleKey, refKey),把天數之類的設定塞進
  * ruleKey 會讓每次調整設定都產生一組全新的鍵,已發過的提醒會再發一輪。
